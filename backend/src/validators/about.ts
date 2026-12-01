@@ -1,11 +1,94 @@
 import { scrapeUrl } from '../scraper/pageScraper';
 import { lookupIssn } from '../issn/issnClient';
+import { analyzePageContent } from '../ai/aiClient';
 import type { AboutData } from '../types/formData';
 import type { ReportItem } from '../types/report';
+import type { ScrapeResult } from '../scraper/pageScraper';
 import { describeAccessFailure } from './shared';
 
-export async function validateAbout(data: AboutData): Promise<ReportItem[]> {
+/**
+ * DOAJ Guide v2.9, "Journal website": the country given in the application
+ * and on the website must be where the publisher is registered and carries
+ * out its business. Missing country is a fail. The contact page (or the
+ * homepage, if none is given) is checked for a matching address; no match is
+ * a warning, because the address may sit on yet another page.
+ */
+async function checkPublisherCountry(
+  data: AboutData,
+  homepage: ScrapeResult | null,
+  language?: string
+): Promise<ReportItem> {
+  const country = (data.publisherCountry ?? '').replace(/[^\p{L}\p{N} .,'()-]/gu, '').trim().slice(0, 100);
+  if (!country) {
+    return {
+      section: 'About',
+      field: 'publisherCountry',
+      status: 'fail',
+      message: 'No publisher country provided.',
+      suggestion:
+        'Give the country where the publisher is registered and carries out its business activities. It must match the publisher information on the journal website.',
+    };
+  }
+  const suggestion = `Show the publisher's name and full address (in ${country}) on the journal website, e.g. on the Contact page or in the footer. The country must be where the publisher is registered and operates.`;
+
+  // Prefer the contact page (where most journals put the postal address);
+  // fall back to the already-scraped homepage when none is given.
+  const contactUrl = (data.contactPageUrl ?? '').trim();
+  const source = contactUrl ? await scrapeUrl(contactUrl) : homepage;
+  const sourceUrl = contactUrl || data.homepageUrl;
+  const pageLabel = contactUrl ? 'contact page' : 'homepage';
+  if (!source?.accessible) {
+    return {
+      section: 'About',
+      field: 'publisherCountry',
+      status: 'warning',
+      message: `Publisher country "${country}" could not be checked against the website because the ${pageLabel} was not reachable.`,
+      suggestion,
+      url: sourceUrl || undefined,
+    };
+  }
+  // Addresses often sit in the footer, so give the AI both ends of the page
+  // instead of only the first 3000 characters.
+  const text = source.text;
+  const pageText = text.length > 3000 ? `${text.slice(0, 1500)} … ${text.slice(-1500)}` : text;
+  const publisher = (data.publisherName ?? '').slice(0, 200);
+  const analysis = await analyzePageContent({
+    pageText,
+    criteria: `Does this page state the publisher${publisher ? ` ("${publisher}")` : ''} with an address or location in the country "${country}"? Answer found=true only if the stated publisher location is in that country.`,
+    url: sourceUrl,
+    language,
+  });
+  if (analysis.found) {
+    return {
+      section: 'About',
+      field: 'publisherCountry',
+      status: 'pass',
+      message: `The website shows publisher information located in ${country}.`,
+      suggestion: '',
+      url: sourceUrl,
+      confidence: analysis.confidence,
+      evidence: analysis.evidence,
+    };
+  }
+  return {
+    section: 'About',
+    field: 'publisherCountry',
+    status: 'warning',
+    message: analysis.skipped
+      ? `Publisher country "${country}" could not be verified: AI verification did not run. ${analysis.evidence}`
+      : `The ${pageLabel} does not show a publisher address in ${country}. ${analysis.evidence}`,
+    suggestion: contactUrl
+      ? suggestion
+      : `${suggestion} If the address is on a contact page, add its URL in the form so it can be checked.`,
+    url: sourceUrl,
+    confidence: analysis.skipped ? undefined : analysis.confidence,
+    evidence: analysis.skipped ? undefined : analysis.evidence,
+  };
+}
+
+export async function validateAbout(data: AboutData, language?: string): Promise<ReportItem[]> {
   const results: ReportItem[] = [];
+  let homepage: ScrapeResult | null = null;
 
   // Check 1: Homepage accessibility
   if (!data.homepageUrl) {
@@ -18,6 +101,7 @@ export async function validateAbout(data: AboutData): Promise<ReportItem[]> {
     });
   } else {
     const scraped = await scrapeUrl(data.homepageUrl);
+    homepage = scraped;
     if (scraped.accessible) {
       results.push({
         section: 'About',
@@ -95,6 +179,9 @@ export async function validateAbout(data: AboutData): Promise<ReportItem[]> {
       });
     }
   }
+
+  // Check 4: Publisher country matches the website
+  results.push(await checkPublisherCountry(data, homepage, language));
 
   return results;
 }
